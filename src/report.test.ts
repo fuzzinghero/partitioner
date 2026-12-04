@@ -148,6 +148,55 @@ it('agrees with core grouping and request evidence without mutating the original
   expect(JSON.stringify(analysis)).toBe(before);
 });
 
+it.each(['buildReport', 'analyzeReport'] as const)(
+  '%s preserves interleaved presentation and evidence selection within the same priority',
+  async (api) => {
+    const ordinary = 96;
+    const entries = Array.from({ length: ordinary + 8 }, (_, id) =>
+      row(
+        'review',
+        {
+          content: {
+            mimeType: 'application/json',
+            text: JSON.stringify({
+              kind: id < ordinary ? 'normal' : 'exception',
+              value: 4100 + id,
+            }),
+          },
+        },
+        { headers: [{ name: 'X-Reference', value: `captured-row-${id}` }] },
+      ),
+    );
+    const file = capture(entries);
+    const analysis = await analyze(file);
+    const report = (options?: ReportOptions) =>
+      api === 'buildReport' ? buildReport(analysis, options) : analyzeReport(file, options);
+    const expected = [
+      ...Array.from({ length: 8 }, (_, i) => [i, ordinary + i]).flat(),
+      ...Array.from({ length: ordinary - 8 }, (_, i) => i + 8),
+    ];
+    const full = await report();
+    expect(full.contexts[0].partitions.map((partition) => partition.sample?.entry)).toEqual(
+      expected,
+    );
+    expect(full.contexts[0].partitions.map((partition) => partition.number)).toEqual(
+      expected.map((entry) => entry + 1),
+    );
+
+    const bounded = await report({ reportLimits: { evidenceChars: 4000 } });
+    expect(bounded.coverage.samplesIncluded).toBeLessThan(entries.length);
+    expect(bounded.contexts[0].partitions.map((partition) => partition.number)).toEqual(
+      expected.map((entry) => entry + 1),
+    );
+    const usefulSample = bounded.contexts[0].partitions[1].sample;
+    expect(usefulSample).toMatchObject({
+      entry: ordinary,
+      request: { headers: entries[ordinary].request.headers },
+      response: { body: { text: entries[ordinary].response.content.text } },
+    });
+  },
+);
+
 it('keeps query vectors, JSON strings, exact numeric lexemes and full JSON paths legible', async () => {
   const file = capture(
     ['first', 'second'].map((value, id) =>
@@ -515,6 +564,37 @@ describe('protocol failure reporting', () => {
     expect(failed.variations.fields.some((f) => f.category === 'Query')).toBe(false);
     expect(report.coverage.variationPartitionsIncluded).toBe(1);
     expect(report.coverage.variationPartitionsOmitted).toBe(2);
+  });
+
+  it('keeps failure and volume evidence priority separate from the review sequence', async () => {
+    const file = new Blob([
+      JSON.stringify({
+        log: {
+          entries: [403, 200, 200, 0].map((status) => ({
+            request: { method: 'GET', url: 'https://example.test/items', headers: [] },
+            response: {
+              status,
+              headers: [],
+              content: { mimeType: 'text/plain', ...(status ? { text: String(status) } : {}) },
+            },
+          })),
+        },
+      }),
+    ]);
+    // Each variation query charges all four requests in the context.
+    const report = await analyzeReport(file, { reportLimits: { variationEntries: 8 } });
+    expect(
+      report.contexts[0].partitions.map((p) => [
+        p.number,
+        p.requestCount,
+        p.statuses,
+        p.variations.coverage.state,
+      ]),
+    ).toEqual([
+      [1, 1, [403], 'omitted'],
+      [2, 2, [200], 'available'],
+      [3, 1, [null], 'available'],
+    ]);
   });
 
   it('preserves the captured failure details while classifying the protocol difference', async () => {

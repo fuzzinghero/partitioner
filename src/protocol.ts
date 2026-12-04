@@ -8,6 +8,8 @@ import type {
   GroupRow,
   Page,
   Summary,
+  ReviewPage,
+  ReviewQuery,
 } from './types.js';
 import type { Entry } from './public-types.js';
 
@@ -34,6 +36,7 @@ export type Command =
       anchor?: number;
       method?: string;
     }
+  | ({ type: 'review' } & ReviewQuery)
   | { type: 'entry'; id: number }
   | { type: 'request-changes'; id: number }
   | { type: 'compare'; reference: number; comparison: number };
@@ -43,6 +46,7 @@ export type Reply =
   | { type: 'ready'; summary: Summary; seq: number }
   | { type: 'groups'; data: Page<GroupRow>; seq: number }
   | { type: 'members'; data: Page<EntryRow>; seq: number }
+  | { type: 'review'; data: ReviewPage; seq: number }
   | { type: 'entry'; data: Entry; seq: number }
   | { type: 'request-changes'; data: RequestChanges; seq: number }
   | { type: 'compare'; data: Comparison; seq: number }

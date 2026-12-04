@@ -85,7 +85,7 @@ describe('learned response evidence', () => {
     }
   });
 
-  it('learns arbitrary diagnostic header components and composes with anonymous body clocks', async () => {
+  it('preserves untyped numeric header components beside anonymous body clocks', async () => {
     const entries = ids.map((id, i) =>
       exchange(i, { message: 'Rejected input', opaque: stamp(i) }, [
         {
@@ -96,7 +96,7 @@ describe('learned response evidence', () => {
       ]),
     );
     const a = await run(entries);
-    expect(a.outcomes.map((g) => g.members)).toEqual([[0, 1, 2, 3, 4, 5, 6, 7]]);
+    expect(a.outcomes.map((g) => g.members)).toEqual([[0], [1], [2], [3], [4], [5], [6], [7]]);
     expect(a.entries[0].responseHeaders[1].value).toContain(ids[0]);
   });
 
@@ -141,7 +141,7 @@ describe('learned response evidence', () => {
     expect((await run(entries)).outcomes.map((g) => g.members.length)).toEqual([16]);
   });
 
-  it('normalizes unreflected diagnostic labels inside a compound header', async () => {
+  it('preserves numeric states inside a rotating compound header', async () => {
     const entries = ids.map((id, i) =>
       exchange(i, { message: 'Rejected' }, [
         {
@@ -151,7 +151,7 @@ describe('learned response evidence', () => {
       ]),
     );
     const a = await run(entries);
-    expect(a.outcomes.map((g) => g.members)).toEqual([[0, 1, 2, 3, 4, 5, 6, 7]]);
+    expect(a.outcomes.map((g) => g.members)).toEqual([[0], [1], [2], [3], [4], [5], [6], [7]]);
   });
 
   it('groups equivalent successful responses across arbitrary request credentials', async () => {
@@ -195,7 +195,7 @@ describe('learned response evidence', () => {
     }
   });
 
-  it('normalizes high-variance numeric components without timing correlation', async () => {
+  it('preserves high-variance bare numeric components', async () => {
     const entries = ids.map((id, i) => {
       const e = exchange(i, { message: 'Rejected' }, [
         {
@@ -206,7 +206,7 @@ describe('learned response evidence', () => {
       e.time = 100;
       return e;
     });
-    expect((await run(entries)).outcomes).toHaveLength(1);
+    expect((await run(entries)).outcomes).toHaveLength(8);
   });
 
   it('uses supplied request associations for anonymous compound identifier evidence', async () => {
@@ -579,40 +579,46 @@ describe('timing-aware header evidence', () => {
       [0, 1, 2, 3, 4, 5, 6, 7],
     ]);
   });
-  it('combines standard durations and corroborated anonymous fractional runtimes without Date', async () => {
+  it('preserves fractional values without units despite companion identifiers', async () => {
     const rows = entries();
     const a = await run(rows);
-    expect(a.outcomes.map((g) => g.members)).toEqual([[0, 1, 2, 3, 4, 5, 6, 7]]);
+    expect(a.outcomes.map((g) => g.members)).toEqual([[0], [1], [2], [3], [4], [5], [6], [7]]);
     expect(a.entries[0].responseHeaders).toEqual(rows[0].response.headers);
-    expect(a.outcomes[0].normalizations).toContain('response-headers');
   });
-  it('normalizes high-variance decimals and corroborated copied measurements', async () => {
-    expect((await run(entries(true, false))).outcomes).toHaveLength(1);
+  it('preserves bare decimals even when another header reflects request input', async () => {
+    expect((await run(entries(true, false))).outcomes).toHaveLength(8);
     const rows = entries();
     for (const row of rows)
       row.request.headers.push({ name: 'Input-Value', value: row.response.headers[2].value });
-    expect((await run(rows)).outcomes).toHaveLength(1);
+    expect((await run(rows)).outcomes).toHaveLength(8);
   });
   it.each(['description', 'metric', 'unknown parameter'])(
-    'groups diagnostic Server-Timing %s variation while preserving raw values',
+    'preserves Server-Timing %s variation independently of opaque traces',
     async (kind) => {
-      const rows = [...entries(), ...entries()];
+      const rows = [...entries(false), ...entries(false)];
+      for (const row of rows)
+        row.response.headers.push({
+          name: 'Server-Timing',
+          value: 'render;dur=1.25;desc="view, cached"',
+        });
       for (const row of rows.slice(8))
         row.response.headers[1].value =
           kind === 'description'
             ? row.response.headers[1].value.replace('view, cached', 'view, changed')
             : row.response.headers[1].value + (kind === 'metric' ? ', other;dur=1' : ';app=other');
-      expect((await run(rows)).outcomes.map((g) => g.members.length).sort()).toEqual([16]);
+      expect((await run(rows)).outcomes.map((g) => g.members.length).sort()).toEqual([8, 8]);
     },
   );
   it.each(['app;dur=-1', 'app;dur=1;dur=2', 'app;dur=NaN', 'app;dur="2"', 'app;dur=2,'])(
-    'groups opaque diagnostic timing syntax %s without rewriting evidence',
+    'preserves unsupported timing syntax %s without rewriting evidence',
     async (value) => {
       const rows = entries();
-      for (const [i, row] of rows.entries())
+      for (const [i, row] of rows.entries()) {
+        row.response.headers.splice(2, 1);
         row.response.headers[1].value = value + (i % 2 ? ';' : '');
+      }
       const result = await run(rows);
-      expect(result.outcomes.map((g) => g.members.length)).toEqual([8]);
+      expect(result.outcomes.map((g) => g.members.length)).toEqual([4, 4]);
       expect(result.entries.map((e) => e.responseHeaders[1].value)).toEqual(
         rows.map((r) => r.response.headers[1].value),
       );
@@ -1195,7 +1201,7 @@ it('compares identical response bodies when complete request bytes use unsupport
   expect((await analyze(capture())).outcomes).toHaveLength(3);
 });
 
-it('groups matching bodies across optional and repeated infrastructure headers', async () => {
+it('preserves optional and repeated infrastructure headers with unsupported value variation', async () => {
   const entries = Array.from({ length: 24 }, (_, i) => ({
     request: { method: 'GET', url: 'https://service.invalid/api/check', headers: [] },
     response: {
@@ -1216,8 +1222,10 @@ it('groups matching bodies across optional and repeated infrastructure headers',
     },
   }));
   const result = await analyze(new Blob([JSON.stringify({ log: { entries } })]));
-  expect(result.outcomes.map((g) => g.members.length)).toEqual([24]);
-  expect(result.outcomes[0].normalizations).toContain('response-headers');
+  expect(result.outcomes.map((g) => g.members)).toEqual([
+    [0, 3, 6, 9, 12, 15, 18, 21],
+    ...[1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23].map((id) => [id]),
+  ]);
   expect(result.entries[1].responseHeaders).toEqual(entries[1].response.headers);
 });
 it('keeps confirmed repeated header reflections distinct from unreflected matching bodies', async () => {
@@ -1341,4 +1349,159 @@ it('keeps complete header evidence when shared reflection matching work is exhau
   expect(result.entries.map((e) => e.responseHeaders)).toEqual(
     entries.map((e) => e.response.headers),
   );
+});
+
+it('retains constant header presence and duplicate occurrences beside rotating trace noise', async () => {
+  const entries = [0, 1, 2, 1, 0].map((occurrences, i) => ({
+    request: { method: 'GET', url: 'https://example.test/constant-headers', headers: [] },
+    response: {
+      status: 200,
+      headers: [
+        ...Array.from({ length: occurrences }, () => ({
+          name: i % 2 ? 'X-Constant' : 'x-constant',
+          value: 'deny',
+        })),
+        {
+          name: 'Anonymous-Trace',
+          value: createHash('sha256').update(`constant-control-${i}`).digest('hex'),
+        },
+      ],
+      content: { mimeType: 'application/json', text: '{"same":true}' },
+    },
+  }));
+  const result = await analyze(new Blob([JSON.stringify({ log: { entries } })]));
+  expect(result.outcomes.map((g) => g.members)).toEqual([[0, 4], [1, 3], [2]]);
+});
+
+describe('response header policy', () => {
+  type Header = { name: string; value: string };
+  const trace = (i: number) => createHash('sha256').update(`trace-${i}`).digest('hex');
+  const exchange = (value: unknown, headers: Header[] = []) => ({
+    request: { method: 'GET', url: 'https://example.test/result', headers: [] },
+    response: {
+      status: 200,
+      headers,
+      content: { mimeType: 'application/json', text: JSON.stringify(value) },
+    },
+  });
+  const run = (entries: ReturnType<typeof exchange>[], totalBodyBytes = 0) =>
+    analyze(new Blob([JSON.stringify({ log: { entries } })]), { limits: { totalBodyBytes } });
+
+  describe('header outcome boundaries', () => {
+    it.each(['X-Policy', 'Arbitrary-Decision', 'Example-Unfamiliar'])(
+      'exposes %s policy outcomes among numerous headers without fragmenting traces',
+      async (name) => {
+        for (const count of [0, 20, 150]) {
+          for (const position of [0, count]) {
+            const entries = Array.from({ length: 100 }, (_, i) => {
+              const headers = Array.from({ length: count }, (_, n) => ({
+                name: `Static-${n}`,
+                value: 'fixed',
+              }));
+              headers.splice(position, 0, { name, value: i === 99 ? 'allow' : 'deny_' });
+              headers.push({ name: 'Unfamiliar-Trace', value: trace(i) });
+              return exchange(
+                { detail: 'same', clock: `2026-11-09T10:00:${String(i % 60).padStart(2, '0')}Z` },
+                headers,
+              );
+            });
+            const result = await run(entries);
+            expect(result.outcomes.map((g) => g.members.length)).toEqual([99, 1]);
+            expect(
+              result.outcomes
+                .slice(0, 2)
+                .map(
+                  (g) =>
+                    entries[g.representative].response.headers.find((h) => h.name === name)!.value,
+                ),
+            ).toEqual(['deny_', 'allow']);
+          }
+        }
+      },
+    );
+
+    it('preserves small custom-header value sets that resemble generic identifiers', async () => {
+      const values = ['custom-a1', 'custom-b2', 'custom-c3', 'custom-d4'];
+      const entries = values.flatMap((value, i) =>
+        [0, 1, 2].map(() =>
+          exchange({ same: true }, [
+            { name: 'Unfamiliar-State', value },
+            { name: 'Unfamiliar-Trace', value: trace(i) },
+          ]),
+        ),
+      );
+      expect((await run(entries)).outcomes.map((g) => g.members)).toEqual([
+        [0, 1, 2],
+        [3, 4, 5],
+        [6, 7, 8],
+        [9, 10, 11],
+      ]);
+    });
+
+    it('preserves cache policies through body and header normalization and preview eviction', async () => {
+      const entries = Array.from({ length: 20 }, (_, i) =>
+        exchange({ clock: `2026-11-09T10:00:${String(i).padStart(2, '0')}Z` }, [
+          { name: 'Cache-Control', value: i < 10 ? 'private, no-store' : 'public, max-age=60' },
+          { name: 'Anonymous-Trace', value: trace(i) },
+        ]),
+      );
+      for (const bytes of [0, 1024 * 1024]) {
+        const result = await run(entries, bytes);
+        expect(result.outcomes.map((g) => g.members)).toEqual([
+          Array.from({ length: 10 }, (_, i) => i),
+          Array.from({ length: 10 }, (_, i) => i + 10),
+        ]);
+      }
+    });
+
+    it.each(['Cache-Control', 'Arbitrary-Policy'])(
+      'preserves %s absence, duplicate occurrences, malformed values and literal formatting',
+      async (name) => {
+        const variants: Header[][] = [
+          [],
+          [{ name, value: 'private, no-store' }],
+          [
+            { name, value: 'private, no-store' },
+            { name, value: 'public, max-age=60' },
+          ],
+          [
+            { name, value: 'public, max-age=60' },
+            { name, value: 'private, no-store' },
+          ],
+          [{ name, value: 'private, no-store\r\ninvalid' }],
+          [{ name, value: 'private,  no-store' }],
+          [{ name, value: 'no-store, private' }],
+        ];
+        const entries = variants.flatMap((headers, i) =>
+          [0, 1].map((copy) =>
+            exchange({ same: true }, [
+              ...headers,
+              { name: 'Anonymous-Trace', value: trace(i * 2 + copy) },
+            ]),
+          ),
+        );
+        const result = await run(entries);
+        // Malformed syntax stays wholly literal, including its rotating companion.
+        expect(result.outcomes.map((g) => g.members)).toEqual([
+          [0, 1],
+          [2, 3],
+          [4, 5],
+          [6, 7],
+          [8],
+          [9],
+          [10, 11],
+          [12, 13],
+        ]);
+      },
+    );
+
+    it('keeps cache-policy values literal even when they are request reflections', async () => {
+      const entries = ['private, no-store', 'public, max-age=60'].map((value) => {
+        const e = exchange({ same: true }, [{ name: 'Cache-Control', value }]);
+        e.request.url += '?q=' + encodeURIComponent(value);
+        return e;
+      });
+      expect((await run(entries)).outcomes).toHaveLength(2);
+    });
+  });
 });

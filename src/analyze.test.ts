@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { expect, it, vi, describe } from 'vitest';
 import { analyze, groupPage, memberPage } from './analyze.js';
 import { compare } from './diff.js';
@@ -386,4 +387,65 @@ it('keeps repeated-reflection buckets stable across order, methods, retention an
       }
     }
   }
+});
+
+describe('analysis cache isolation', () => {
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const row = (text = '{"value":1}', headers = [{ name: 'X-Input', value: 'fixed' }]) => ({
+    request: { method: 'GET', url: 'https://example.test/items', headers },
+    response: { status: 200, headers: [], content: { mimeType: 'application/json', text } },
+  });
+  const capture = (entries: unknown[]) => new Blob([JSON.stringify({ log: { entries } })]);
+
+  it('validates encodings and ambiguity before reusing any digest or parsed features', async () => {
+    const plain = row('YQ==');
+    plain.response.content.mimeType = 'text/plain';
+    const base64 = structuredClone(plain);
+    Object.assign(base64.response.content, { encoding: 'base64' });
+    const invalidDisplay = structuredClone(plain);
+    Object.assign(invalidDisplay.response.content, { _displayEncoding: 'latin1' });
+    const invalidBase64 = structuredClone(plain);
+    Object.assign(invalidBase64.response.content, { encoding: 'base64', text: 'YQ' });
+    const brokenUnicode = structuredClone(plain);
+    brokenUnicode.response.content.text = '\ud800';
+    const replacement = structuredClone(plain);
+    replacement.response.content.text = '\ufffd';
+    const result = await analyze(
+      capture([plain, base64, invalidDisplay, invalidBase64, brokenUnicode, replacement]),
+    );
+    expect(result.entries.map((e) => e.body.state)).toEqual([
+      'text',
+      'text',
+      'invalid',
+      'invalid',
+      'invalid',
+      'text',
+    ]);
+    expect(result.entries[0].body.hash).toBe(digest('YQ=='));
+    expect(result.entries[1].body.hash).toBe(digest('a'));
+    expect(result.entries[5].body.hash).toBe(digest('\ufffd'));
+    const json = row();
+    const generic = structuredClone(json);
+    generic.response.content.mimeType = 'text/plain';
+    const ambiguous = structuredClone(json);
+    ambiguous.response.headers = [{ name: 'Content-Type', value: 'application/xml' }] as never;
+    const cases = await analyze(capture([json, generic, ambiguous, json]));
+    expect(cases.entries[0].body.shapeKind).toBe('JSON canonical values');
+    expect(cases.entries[1].body.shapeKind).toBe('Detected JSON canonical values');
+    expect(cases.entries[2].body.shape).toBeUndefined();
+    expect(cases.entries[0].outcome).toBe(cases.entries[3].outcome);
+  });
+  it('does not carry shape-work or text-retention policy between concurrent analyses', async () => {
+    const file = capture([row(), row('{"value":2}'), row()]);
+    const [normal, bounded] = await Promise.all([
+      analyze(file),
+      analyze(file, { limits: { shapeNodes: 0, totalBodyBytes: 0 } }),
+    ]);
+    expect(normal.entries[0].body.shape).toBeDefined();
+    expect(normal.entries[0].body.text).toBe('{"value":1}');
+    expect(
+      bounded.entries.every((e) => e.body.shape === undefined && e.body.text === undefined),
+    ).toBe(true);
+    expect(normal.entries.map((e) => e.body.hash)).toEqual(bounded.entries.map((e) => e.body.hash));
+  });
 });

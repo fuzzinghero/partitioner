@@ -1,3 +1,4 @@
+import { ExactCache } from './exact-cache.js';
 import { parseLosslessJson, isNumberToken, numberSource } from './lossless-json.js';
 import { xmlAttributeTemplate } from './xml-canonical.js';
 import { structuredFields, structuredFormat, STRUCTURE_LIMITS } from './structured.js';
@@ -6,16 +7,66 @@ import type { Body, Entry, Limits } from './types.js';
 import { PREVIEW_CHARS } from './types.js';
 
 const encoder = new TextEncoder();
+// Display evidence is private and never substitutes for complete-body grouping hashes.
+const previewEvidence = new WeakMap<Body, string>();
+
+export function sameBodyEvidence(original: Body, reread: Body): boolean {
+  if (original.hash !== reread.hash) return false;
+  // A per-entry reread can classify identical bytes differently with a fresh shape budget.
+  if (original.hash !== undefined) return true;
+  if (original.state !== reread.state) return false;
+  if (
+    original.previewDeferred ||
+    original.preview !== undefined ||
+    reread.previewDeferred ||
+    reread.preview !== undefined
+  ) {
+    const expected = previewEvidence.get(original);
+    return expected !== undefined && expected === previewEvidence.get(reread);
+  }
+  return true;
+}
+
+/** Restore only the display fields that were deferred, keeping the import classification. */
+export function restoreBodyDisplay(original: Body, reread: Body): Body {
+  return {
+    ...original,
+    ...(original.evicted && reread.text !== undefined ? { text: reread.text, evicted: false } : {}),
+    ...(original.previewDeferred && reread.preview !== undefined
+      ? { preview: reread.preview, previewDeferred: false }
+      : {}),
+  };
+}
 
 export interface Budget {
   bytes: number;
   nodes: number;
+  digests?: ExactCache<string>;
   shapes?: Map<string, Pick<Body, 'shape' | 'shapeKind' | 'shapeWarning'>>;
 }
 export const sha256 = async (bytes: Uint8Array<ArrayBuffer>): Promise<string> =>
   Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) =>
     x.toString(16).padStart(2, '0'),
   ).join('');
+/** Call only after validating the source encoding. A namespace distinguishes decoded bytes. */
+async function memoDigest(
+  budget: Budget,
+  key: string | undefined,
+  bytes: () => Uint8Array<ArrayBuffer>,
+): Promise<string> {
+  if (key === undefined) return sha256(bytes());
+  budget.digests ??= new ExactCache<string>();
+  const found = budget.digests.get(key);
+  if (found !== undefined) return found;
+  const digest = await sha256(bytes());
+  budget.digests.set(key, digest, digest.length * 2);
+  return digest;
+}
+export const fingerprintText = (text: string, budget: Budget): Promise<string> =>
+  memoDigest(budget, text.length <= 64 * 1024 ? 'utf8:' + text : undefined, () =>
+    encoder.encode(text),
+  );
+
 export const isJson = (mime: string) => structuredFormat(mime) === 'JSON';
 /** Shared response boundary identity; missing declarations need validated detection. */
 export const responseMimeIdentity = (entry: Entry) =>
@@ -77,7 +128,7 @@ export async function readBody(
   analyzeShape = true,
 ): Promise<Body> {
   const content = record(contentValue);
-  const limited = (sourceText?: string, bytes?: number): Body => {
+  const limited = async (sourceText?: string, bytes?: number): Promise<Body> => {
     const result: Body = {
       state: 'limited',
       bytes,
@@ -86,6 +137,8 @@ export async function readBody(
     if (sourceText !== undefined && content.encoding === undefined && isText(mime)) {
       let preview = sourceText.slice(0, PREVIEW_CHARS);
       if (/[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0, -1);
+      // JSON preserves even unpaired UTF-16 units; UTF-8 alone would replace them.
+      previewEvidence.set(result, await fingerprintText(JSON.stringify(preview), budget));
       const size = encoder.encode(preview).length;
       if (budget.bytes + size <= limits.totalBodyBytes) {
         result.preview = preview;
@@ -139,7 +192,13 @@ export async function readBody(
   if (bytes.length > limits.bodyBytes) {
     return limited(text, bytes.length);
   }
-  const hash = await sha256(bytes);
+  const hash = await memoDigest(
+    budget,
+    text.length <= 64 * 1024
+      ? (content.encoding === 'base64' ? 'base64:' : 'utf8:') + text
+      : undefined,
+    () => bytes,
+  );
   // HAR content.text is already decoded; retained Content-Encoding does not trigger decompression.
   const generic =
     analyzeShape && bytes.length <= 64 * 1024 && (mime === '' || /^text\/plain(?:;|$)/i.test(mime));

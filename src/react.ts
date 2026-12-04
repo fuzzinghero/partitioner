@@ -24,6 +24,7 @@ export function useAnalyzer(options?: AnalyzerOptions) {
   return {
     ...snapshot,
     analyze: client.analyze,
+    getReview: client.getReview,
     getPartitions: client.getPartitions,
     getContexts: client.getContexts,
     getMembers: client.getMembers,

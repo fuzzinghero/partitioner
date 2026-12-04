@@ -14,6 +14,7 @@ export interface ResponseSlot {
 export interface ResponseSlots {
   skeleton: string;
   slots: readonly ResponseSlot[];
+  lexicalOnly?: boolean;
 }
 
 /** Complete bounded decomposition. Unsupported input has no partial representation. */
@@ -82,12 +83,16 @@ export function decomposeBody(text: string, mime: string): ResponseSlots | undef
       if (!structuredFields(text, mime)) return;
     }
     if (html || xml || multipart || /^text\/plain(?:;|$)/i.test(mime)) {
+      const markup = html || xml ? markupSpans(text, xml, true) : undefined;
       const spans =
-        html || xml
-          ? (markupSpans(text, xml, true) ?? (!xml ? lexicalDataSpans(text) : undefined))
-          : multipart
-            ? multipartSpans(text, mime)
-            : [{ start: 0, end: text.length }];
+        markup ??
+        (html
+          ? lexicalDataSpans(text)
+          : xml
+            ? undefined
+            : multipart
+              ? multipartSpans(text, mime)
+              : [{ start: 0, end: text.length }]);
       if (!spans) return;
       const slots: ResponseSlot[] = [],
         scaffold: unknown[] = [];
@@ -102,7 +107,11 @@ export function decomposeBody(text: string, mime: string): ResponseSlots | undef
       }
       scaffold.push(text.slice(end));
       if (slots.length > 400) return;
-      return { skeleton: JSON.stringify([mime.split(';')[0].toLowerCase(), scaffold]), slots };
+      return {
+        skeleton: JSON.stringify([mime.split(';')[0].toLowerCase(), scaffold]),
+        slots,
+        ...(html && !markup ? { lexicalOnly: true } : {}),
+      };
     }
   } catch {
     /* Malformed/ambiguous/over-budget content remains literal. */

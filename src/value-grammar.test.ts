@@ -21,7 +21,7 @@ it.each([
   'Rejected account 12345',
   'https://account12345.test',
 ])('keeps non-identifier application text literal: %s', (value) => {
-  expect(distributionValue(value, 'string')).toBe(false);
+  expect(distributionValue(value)).toBe(false);
 });
 it.each(['0123456666666666', '0012345678999999', '0123456789012345'])(
   'recognizes a varied hex token without a base64 entropy threshold: %s',

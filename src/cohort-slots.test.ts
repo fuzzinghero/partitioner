@@ -16,10 +16,15 @@ it('keeps constants and incompatible measurements', () => {
   expect(classifyVariance(slots(['12.4ms', '12.4ms']))).toBe('constant');
   expect(classifyVariance(slots(['12.4ms', '14.1s']))).toBe('behavioral');
 });
-it('requires four distinct values for generic numeric inference', () => {
+it('preserves small generic numeric state sets', () => {
   expect(classifyVariance(slots(['11', '14', '9'], 'number'))).toBe('behavioral');
-  expect(classifyVariance(slots(['11', '14', '9', '18', '12'], 'number'))).toBe('volatile');
+  expect(classifyVariance(slots(['11', '14', '9', '18', '12'], 'number'))).toBe('behavioral');
   expect(classifyVariance(slots(['11', '11', '14', '9'], 'number'))).toBe('behavioral');
+});
+it('keeps scientific notation literal alongside identifier-shaped values', () => {
+  expect(classifyVariance(slots(['1.234e10', '2.345e11', 'refA1001', 'refB1002']))).toBe(
+    'behavioral',
+  );
 });
 it('keeps boolean flips, different enum states, and mixed types', () => {
   expect(classifyVariance(slots(['false', 'true'], 'boolean'))).toBe('behavioral');
@@ -62,7 +67,7 @@ it('deduplicates statistical observations so repeated captures cannot change var
   const a = classifyCohort(rows);
   const b = classifyCohort([...rows, ...rows.map((r) => ({ ...r, id: r.id + 5 }))]);
   expect([...a.values()].map((v) => v.key)).toEqual([...b.values()].slice(0, 5).map((v) => v.key));
-  expect(new Set([...a.values()].map((v) => v.key)).size).toBe(1);
+  expect(new Set([...a.values()].map((v) => v.key)).size).toBe(5);
 });
 it('does not erase unit differences through generic high-variance admission', () => {
   expect(classifyVariance(slots(['123456ms', '223456ms', '323456us', '423456us']))).toBe(
@@ -1265,7 +1270,7 @@ it('keeps encoding ambiguity local while normalizing independent opaque variatio
   expect(new Set([...result.values()].map((r) => r.key)).size).toBe(1);
   expect([...result.values()].every((r) => r.noise && !r.reflection)).toBe(true);
 });
-it('keeps format families separate and requires numeric distribution even for large numbers', () => {
+it('keeps format families and large numeric values separate', () => {
   expect(classifyVariance(slots(['1500000000', 'Wed, 21 Oct 2026 07:28:00 GMT']))).toBe(
     'behavioral',
   );
@@ -1313,10 +1318,10 @@ it('bounds subset recovery without lending partial alternatives to support', () 
   expect(result.get(2)?.reflection).toBe(false);
 });
 
-it('normalizes low-cardinality numeric slots over distinct complete observations', () => {
+it('preserves repeated numeric states over distinct complete observations', () => {
   expect(
     classifyVariance(slots(['1', '2', '3', '4', '1', '2', '3', '4', '1', '2'], 'number')),
-  ).toBe('volatile');
+  ).toBe('behavioral');
   expect(
     classifyVariance(
       slots([
@@ -1334,12 +1339,12 @@ it('normalizes low-cardinality numeric slots over distinct complete observations
     ),
   ).toBe('behavioral');
 });
-it('normalizes a varying numeric token beside an independently volatile timestamp', () => {
+it('preserves numeric states beside an independently volatile timestamp', () => {
   const rows = [0, 1, 2, 3].map((i) => ({
     id: i,
     observation: String(i),
     inputs: [],
     slots: slots([`timestamp=2026-11-09T10:00:0${i}Z; attempts=${i % 2}`]),
   }));
-  expect(new Set([...classifyCohort(rows).values()].map((v) => v.key)).size).toBe(1);
+  expect(new Set([...classifyCohort(rows).values()].map((v) => v.key)).size).toBe(2);
 });

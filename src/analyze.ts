@@ -1,3 +1,4 @@
+import type { Budget } from './body.js';
 import { StructuralAnalysis } from './structural-analysis.js';
 import { HeaderStorage } from './header-storage.js';
 import { fingerprintResponseHeaders } from './response-policy.js';
@@ -79,7 +80,7 @@ async function analyzeCapture(
   const started = performance.now(),
     limits = resolveLimits(override, options?.limits);
   const file = input instanceof ArrayBuffer ? new Blob([input]) : input,
-    budget = { bytes: 0, nodes: 0 };
+    budget: Budget = { bytes: 0, nodes: 0 };
   const providedContexts = new Map<number, string>();
   if (options?.contexts !== undefined) {
     if (!Array.isArray(options.contexts) || options.contexts.length > limits.entries)

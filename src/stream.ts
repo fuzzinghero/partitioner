@@ -1,3 +1,4 @@
+import { ExactCache } from './exact-cache.js';
 import { throwIfAborted } from './errors.js';
 import { fileLimitMessage } from './limits.js';
 import { HarError } from './parse.js';
@@ -149,6 +150,8 @@ type Frame = {
   value?: Record<string, unknown> | unknown[];
   start: number;
   seen?: Set<string>;
+  child?: string;
+  childKey?: string;
 };
 const allowed = new Set([
   '',
@@ -186,12 +189,15 @@ const allowed = new Set([
   '/log/entries/*/response/content/encoding',
   '/log/entries/*/response/content/_displayEncoding',
 ]);
-const selectedPath = (path: string) =>
+const selectedPathRaw = (path: string) =>
   /\/postData\/params\/\*(?:\/(name|value|fileName|contentType))?$/.test(path) ||
   allowed.has(path) ||
   /\/(headers|queryString|cookies)\/\*(?:\/(name|value))?$/.test(path);
 // Unselected subtrees have a constant sentinel. Never concatenate attacker-controlled paths.
-const childPath = (frame?: Frame): string => {
+const resolveChildPath = (
+  frame: Frame | undefined,
+  selectedPath: (path: string) => boolean,
+): string => {
   if (!frame) return '';
   if (frame.path === '#' || (frame.type === 'object' && /[~/*]/.test(frame.key))) return '#';
   const path = `${frame.path}/${frame.type === 'array' ? '*' : frame.key}`;
@@ -227,6 +233,26 @@ export async function* streamEntries(
   throwIfAborted(signal);
   if (limits.fileBytes !== null && file.size > limits.fileBytes)
     throw new HarError(fileLimitMessage(limits.fileBytes), 'LIMIT_EXCEEDED');
+  // Decisions are local to this stream and bounded even for arbitrary unknown keys.
+  const decisions = new ExactCache<boolean>(64 * 1024, 512);
+  const selectedPath = (path: string): boolean => {
+    if (path === '#') return false;
+    const found = decisions.get(path);
+    if (found !== undefined) return found;
+    const selected = selectedPathRaw(path);
+    decisions.set(path, selected, 8);
+    return selected;
+  };
+  const childPath = (frame?: Frame): string => {
+    if (!frame) return '';
+    if (frame.child !== undefined && frame.childKey === frame.key) return frame.child;
+    frame.childKey = frame.key;
+    frame.child = resolveChildPath(frame, selectedPath);
+    return frame.child;
+  };
+  // Resolved paths are selected schema paths or '#', so this set is schema-bounded.
+  const stringLimits = new Map<string, number>();
+  let cookieValueChars = STRUCTURE_LIMITS.valueChars;
   const scanner = new Tokenizer(),
     stack: Frame[] = [],
     utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -383,8 +409,18 @@ export async function* streamEntries(
         next?.path === '/log/entries' &&
         (next.state === 'value' || next.state === 'value-required') &&
         count >= limits.entries;
-      scanner.limit =
-        next?.state === 'value' ? fieldLimit(nextPath, limits) : limits.fieldChars * 6 + 2;
+      if (next?.state === 'value') {
+        if (cookieValueChars !== STRUCTURE_LIMITS.valueChars) {
+          stringLimits.clear();
+          cookieValueChars = STRUCTURE_LIMITS.valueChars;
+        }
+        let limit = stringLimits.get(nextPath);
+        if (limit === undefined) {
+          limit = fieldLimit(nextPath, limits);
+          stringLimits.set(nextPath, limit);
+        }
+        scanner.limit = limit;
+      } else scanner.limit = limits.fieldChars * 6 + 2;
       if (source) yield source;
     }
     byteProgress(Math.min(file.size, offset + readBytes));

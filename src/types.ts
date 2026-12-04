@@ -59,6 +59,7 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
   fieldChars: 8192,
 });
 export const PAGE_ROWS = 50;
+export const REVIEW_COUNT = 75;
 export const MAX_PAGE_ROWS = 1000;
 export const PREVIEW_CHARS = 16384;
 export const DIFF_LIMITS = {
@@ -226,6 +227,43 @@ export interface Page<T> {
   total: number;
   page: number;
 }
+export interface ReviewQuery {
+  /** Maximum representatives to suggest. Defaults to REVIEW_COUNT. */
+  count?: number;
+  /** Continue at this offset within the capture or the selected pattern. */
+  offset?: number;
+  /** Restrict the review to this capture-local pattern ID. */
+  pattern?: number;
+}
+
+export interface ReviewExample {
+  pattern: number;
+  partition: string;
+  representative: number;
+}
+
+export interface ReviewPattern {
+  id: number;
+  label: string;
+  partitionCount: number;
+  requestCount: number;
+  /** More representatives are available in this pattern starting at this offset. */
+  nextOffset: number | null;
+}
+
+export interface ReviewPage {
+  examples: ReviewExample[];
+  patterns: ReviewPattern[];
+  /** Partition count in the current scope, before taking the suggested examples. */
+  total: number;
+  /** Number of review patterns in the complete capture. */
+  totalPatterns: number;
+  /** Capture patterns with no representative on this page. */
+  patternsOutsidePage: number;
+  /** More representatives are available in the current scope at this offset. */
+  nextOffset: number | null;
+}
+
 export interface Change {
   path: string;
   kind: 'added' | 'removed' | 'changed';

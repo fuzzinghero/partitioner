@@ -1,11 +1,11 @@
 import { requestChangesComplete } from './request-analysis.js';
-import { analyze, analyzeEntry, groupPage, memberPage } from './analyze.js';
+import { analyze, groupPage, memberPage } from './analyze.js';
 import { compare } from './diff.js';
+import { reviewPage } from './review-order.js';
 import { HarError, textPrefix } from './parse.js';
 import { sampleHar } from './sample.js';
-import { sourceFor } from './source.js';
+import { hydrateEntry } from './hydrate-entry.js';
 import { PREVIEW_CHARS } from './types.js';
-import { streamEntries } from './stream.js';
 import type { Analysis, Body, Entry } from './types.js';
 import type { Reply, Request } from './protocol.js';
 import type { GroupPageCache } from './analyze.js';
@@ -22,58 +22,9 @@ const preview = (body: Body): Body => {
     displayTruncated: (body.text?.length ?? 0) > PREVIEW_CHARS,
   };
 };
-async function hydrate(e: Entry): Promise<Entry> {
-  if (
-    !source ||
-    (!e.body.evicted &&
-      !e.requestBody.evicted &&
-      !e.body.previewDeferred &&
-      !e.requestBody.previewDeferred) ||
-    e.sourceStart === undefined ||
-    e.sourceEnd === undefined
-  )
-    return e;
-  const wrapped = new Blob([
-    '{"log":{"entries":[',
-    source.slice(e.sourceStart, e.sourceEnd),
-    ']}}',
-  ]);
-  const configured = analysis && sourceFor(analysis)?.limits;
-  if (!configured) throw new HarError('Capture configuration unavailable. Reimport the HAR.');
-  // Wrapper bytes are not a new input file. Selected reads need bounded transient space
-  // for both complete bodies and display-only previews, independently of import retention.
-  const limits = {
-    ...configured,
-    fileBytes: null,
-    totalBodyBytes: Math.min(Number.MAX_SAFE_INTEGER, configured.bodyBytes * 2 + PREVIEW_CHARS * 6),
-  };
-  for await (const row of streamEntries(wrapped, limits)) {
-    const full = await analyzeEntry(row.raw, e.id, limits, { bytes: 0, nodes: 0 });
-    if (full.body.hash !== e.body.hash || full.requestBody.hash !== e.requestBody.hash)
-      throw new HarError(
-        'The local file changed or could not be reread consistently. Reimport the HAR.',
-        'SOURCE_CHANGED',
-      );
-    return {
-      ...e,
-      body: {
-        ...e.body,
-        text: full.body.text,
-        preview: full.body.preview,
-        evicted: false,
-        previewDeferred: false,
-      },
-      requestBody: {
-        ...e.requestBody,
-        text: full.requestBody.text,
-        preview: full.requestBody.preview,
-        evicted: false,
-        previewDeferred: false,
-      },
-    };
-  }
-  return e;
-}
+const hydrate = (e: Entry): Promise<Entry> =>
+  analysis ? hydrateEntry(analysis, e) : Promise.resolve(e);
+
 async function handle(req: Request) {
   try {
     if (req.type === 'import' || req.type === 'sample') {
@@ -84,7 +35,10 @@ async function handle(req: Request) {
         source,
         (done, total, entries) => reply({ type: 'progress', done, total, entries }),
         undefined,
-        { limits: req.limits, ...(req.type === 'import' ? { contexts: req.contexts } : {}) },
+        {
+          limits: req.limits,
+          ...(req.type === 'import' ? { contexts: req.contexts } : {}),
+        },
       );
       reply({ type: 'ready', summary: analysis.summary, seq: req.seq });
     } else if (analysis) {
@@ -94,8 +48,12 @@ async function handle(req: Request) {
       ) {
         throw new HarError('Entry unavailable.', 'INVALID_ARGUMENT');
       }
-      if (!['groups', 'request-changes', 'members', 'entry', 'compare'].includes(req.type))
+      if (
+        !['groups', 'request-changes', 'members', 'entry', 'compare', 'review'].includes(req.type)
+      )
         throw new HarError('Unknown worker operation.', 'INVALID_ARGUMENT');
+      if (req.type === 'review')
+        reply({ type: 'review', data: reviewPage(analysis, req), seq: req.seq });
       if (req.type === 'groups')
         reply({
           type: 'groups',

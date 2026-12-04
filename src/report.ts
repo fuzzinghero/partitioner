@@ -9,6 +9,7 @@ import type {
   ReportOptions,
 } from './report-types.js';
 import { HarError, textPrefix } from './parse.js';
+import { restoreBodyDisplay, sameBodyEvidence } from './body.js';
 import { throwIfAborted } from './errors.js';
 import { analyzeEntry } from './analyze.js';
 import { requestChanges } from './request-analysis.js';
@@ -228,28 +229,16 @@ export async function createReport(
     for await (const row of streamEntries(wrapped, configured, undefined, options.signal)) {
       const full = await analyzeEntry(row.raw, entry.id, configured, { bytes: 0, nodes: 0 });
       if (
-        full.body.hash !== entry.body.hash ||
-        full.requestBody.hash !== entry.requestBody.hash ||
+        !sameBodyEvidence(entry.body, full.body) ||
+        !sameBodyEvidence(entry.requestBody, full.requestBody) ||
         full.url !== entry.url ||
         full.method !== entry.method
       )
         throw new HarError('Capture evidence changed. Reimport the HAR.', 'SOURCE_CHANGED');
       return {
         ...entry,
-        body: {
-          ...entry.body,
-          text: full.body.text,
-          preview: full.body.preview,
-          evicted: full.body.evicted,
-          previewDeferred: full.body.previewDeferred,
-        },
-        requestBody: {
-          ...entry.requestBody,
-          text: full.requestBody.text,
-          preview: full.requestBody.preview,
-          evicted: full.requestBody.evicted,
-          previewDeferred: full.requestBody.previewDeferred,
-        },
+        body: restoreBodyDisplay(entry.body, full.body),
+        requestBody: restoreBodyDisplay(entry.requestBody, full.requestBody),
       };
     }
     return entry;
@@ -307,23 +296,25 @@ export async function createReport(
       partitionCount: context.variants,
       partitions: [],
     };
-    // Spend the existing finite budget on failed exchanges before high-volume
-    // response partitions; retain the usual presentation order below.
-    const groups = (partitions.get(context.id) ?? []).sort(
-      (a, b) =>
-        Number(analysis.entries[b.representative].status === 0) -
-          Number(analysis.entries[a.representative].status === 0) ||
-        b.members.length - a.members.length ||
-        (a.number ?? 0) - (b.number ?? 0),
-    );
-    for (const group of groups) {
+    // Allocate evidence to failed exchanges first, then larger partitions.
+    // Break ties in review order and emit each partition at its review position.
+    const evidenceOrder = (partitions.get(context.id) ?? [])
+      .map((group, reviewIndex) => ({ group, reviewIndex }))
+      .sort(
+        (a, b) =>
+          Number(analysis.entries[b.group.representative].status === 0) -
+            Number(analysis.entries[a.group.representative].status === 0) ||
+          b.group.members.length - a.group.members.length ||
+          a.reviewIndex - b.reviewIndex,
+      );
+    for (const { group, reviewIndex } of evidenceOrder) {
       throwIfAborted(options.signal);
       const representative = analysis.entries[group.representative];
       const rows = group.members.map((id) => analysis.entries[id]);
       const basis = group.match ?? 'unavailable';
       const partition: PartitionReport = {
         id: group.id,
-        number: group.number ?? item.partitions.length + 1,
+        number: group.number ?? reviewIndex + 1,
         requestCount: rows.length,
         statuses: [...new Set(rows.map((e) => (e.status === 0 ? null : e.status)))],
         contentTypes: [
@@ -405,12 +396,11 @@ export async function createReport(
       if (partition.variations.coverage.state === 'omitted')
         report.coverage.variationPartitionsOmitted++;
       else report.coverage.variationPartitionsIncluded++;
-      item.partitions.push(partition);
+      item.partitions[reviewIndex] = partition;
       // Allow cancellation during large report projections as well as source reads.
       if ((report.coverage.samplesIncluded + report.coverage.samplesOmitted) % 50 === 0)
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
-    item.partitions.sort((a, b) => b.requestCount - a.requestCount || a.number - b.number);
     report.contexts.push(item);
   }
   throwIfAborted(options.signal);

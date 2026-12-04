@@ -2,6 +2,7 @@
 import { expect, it, describe } from 'vitest';
 import {
   analyze,
+  analyzeReport,
   requestChanges,
   requestChangesComplete,
   analyzeEntry,
@@ -178,4 +179,132 @@ it('keeps normalization evidence isolated from mutations to public group pages',
   expect(page.rows[0].normalizations).toEqual(['detected-json']);
   page.rows[0].normalizations!.length = 0;
   expect(groupPage(result, 'outcomes', 0, '').rows[0].normalizations).toEqual(['detected-json']);
+});
+
+describe('numeric grouping', () => {
+  const row = (body: unknown, headers: { name: string; value: string }[] = []) => ({
+    request: { method: 'GET', url: 'https://example.test/result', headers: [] },
+    response: {
+      status: 200,
+      headers,
+      content: { mimeType: 'application/json', text: JSON.stringify(body) },
+    },
+  });
+  const capture = (entries: ReturnType<typeof row>[]) =>
+    new Blob([JSON.stringify({ log: { entries } })]);
+  it.each(['exact', 'whitespace', 'key order', 'header order', 'date'])(
+    'keeps each distinct result code together across %s representations',
+    async (format) => {
+      const codes = [-1, 0, ...Array.from({ length: 14 }, (_, i) => 4100 + i)];
+      const entries = codes.flatMap((code, i) =>
+        [0, 1].map((copy) => {
+          const headers = [
+            { name: 'Content-Type', value: 'application/json' },
+            { name: 'Cache-Control', value: 'private, no-store' },
+          ];
+          if (copy && format === 'header order') headers.reverse();
+          if (format === 'date')
+            headers.push({
+              name: 'Date',
+              value: new Date(Date.UTC(2026, 11, 4, 12, 0, i * 2 + copy)).toUTCString(),
+            });
+          const body = copy && format === 'key order' ? { ok: false, code } : { code, ok: false };
+          const result = row(body, headers);
+          if (copy && format === 'whitespace')
+            result.response.content.text = ' ' + result.response.content.text;
+          return result;
+        }),
+      );
+      const result = await analyze(capture(entries));
+      expect(result.outcomes.map((group) => group.members)).toEqual(
+        codes.map((_, i) => [i * 2, i * 2 + 1]),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    'keeps rare numeric states visible with rotating trace=%s',
+    async (traces) => {
+      const values = [
+        ...Array<number>(985).fill(100),
+        -1,
+        0,
+        ...Array.from({ length: 13 }, (_, i) => i + 1),
+      ];
+      const entries = values.map((value, i) =>
+        row({
+          value,
+          ...(traces
+            ? {
+                trace: `2026-11-09T10:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+              }
+            : {}),
+        }),
+      );
+      const inferred = await analyze(capture(entries));
+      expect(inferred.outcomes.map((group) => group.members)).toEqual([
+        Array.from({ length: 985 }, (_, i) => i),
+        ...Array.from({ length: 15 }, (_, i) => [985 + i]),
+      ]);
+    },
+  );
+
+  it.each(['body', 'header', 'cookie'])(
+    'preserves all distinct numeric values in %s evidence and reports',
+    async (section) => {
+      const entries = Array.from({ length: 32 }, (_, i) =>
+        row(
+          {
+            value: section === 'body' ? i : 'same',
+            clock: `2026-11-09T10:00:${String(i).padStart(2, '0')}Z`,
+          },
+          section === 'header'
+            ? [{ name: 'Unknown-Counter', value: String(i) }]
+            : section === 'cookie'
+              ? [{ name: 'Set-Cookie', value: `counter=${i}; Path=/` }]
+              : [],
+        ),
+      );
+      const inferred = await analyze(capture(entries));
+      expect(inferred.outcomes.map((group) => group.members)).toEqual(entries.map((_, i) => [i]));
+      const report = await analyzeReport(capture(entries));
+      expect(report.contexts[0].partitions.map((partition) => partition.sample?.entry)).toEqual(
+        entries.map((_, i) => i),
+      );
+    },
+  );
+
+  it.each([0, 1, 2, 3])(
+    'measures mixed-behavior discovery without redefining equivalent account values, shuffle=%i',
+    async (seed) => {
+      const entries = [
+        ...Array.from({ length: 936 }, () => row({ kind: 'ordinary' })),
+        ...Array.from({ length: 16 }, (_, behavior) =>
+          [1, 2, 3, 4].map((account) =>
+            row({ kind: 'exposed', behavior: String.fromCharCode(65 + behavior), account }),
+          ),
+        ).flat(),
+      ];
+      if (seed) {
+        let state = seed;
+        for (let i = entries.length - 1; i > 0; i--) {
+          state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+          const j = state % (i + 1);
+          [entries[i], entries[j]] = [entries[j], entries[i]];
+        }
+      }
+      const defaultResult = await analyze(capture(entries));
+      const discoveries = (result: typeof defaultResult, budget: number) =>
+        new Set(
+          result.outcomes.slice(0, budget).flatMap((g) => {
+            const body = JSON.parse(entries[g.representative].response.content.text);
+            return body.kind === 'exposed' ? [body.behavior] : [];
+          }),
+        ).size;
+      expect(defaultResult.outcomes).toHaveLength(65);
+      expect(discoveries(defaultResult, 10)).toBeGreaterThanOrEqual(9);
+      expect(discoveries(defaultResult, 17)).toBe(16);
+      expect(discoveries(defaultResult, 65)).toBe(16);
+    },
+  );
 });

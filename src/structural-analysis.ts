@@ -1,3 +1,5 @@
+import { ExactCache } from './exact-cache.js';
+import { STRUCTURE_LIMITS } from './structured.js';
 import { decomposeHeaders } from './header-slots.js';
 import { decomposeBody, type ResponseSlot, type ResponseSlots } from './response-slots.js';
 import {
@@ -23,6 +25,7 @@ interface Observation extends ResponseSlots {
   captured: string;
   diagnostics: readonly ResponseSlot[];
   emptyText?: ResponseSlots;
+  body: ResponseSlots;
 }
 export interface StructuralIdentity extends CohortIdentity {
   cohort: string;
@@ -33,6 +36,39 @@ export interface StructuralIdentity extends CohortIdentity {
 export class StructuralAnalysis {
   readonly stats = { work: 0, entryLimited: 0, candidateLimited: 0, captureLimited: 0 };
   private observations = new Map<number, Observation>();
+
+  private bodyFeatures = new ExactCache<{ value?: ResponseSlots }>();
+  private decompose(text: string, mime: string): ResponseSlots | undefined {
+    const key = JSON.stringify([
+      mime,
+      text,
+      STRUCTURE_LIMITS.bytes,
+      STRUCTURE_LIMITS.fields,
+      STRUCTURE_LIMITS.nodes,
+      STRUCTURE_LIMITS.depth,
+      STRUCTURE_LIMITS.valueChars,
+    ]);
+    const found = this.bodyFeatures.get(key);
+    if (found) return found.value;
+    const raw = decomposeBody(text, mime);
+    const value = raw
+      ? Object.freeze({
+          ...raw,
+          slots: Object.freeze(
+            raw.slots.map((slot) =>
+              Object.freeze({ ...slot, path: JSON.stringify(['body', slot.path]) }),
+            ),
+          ),
+        })
+      : undefined;
+    const bytes = value
+      ? 96 +
+        value.skeleton.length * 2 +
+        value.slots.reduce((n, slot) => n + 96 + 2 * (slot.path.length + slot.value.length), 0)
+      : 32;
+    this.bodyFeatures.set(key, { value }, bytes);
+    return value;
+  }
 
   observe(entry: Entry, row: RequestRow | undefined, raw: unknown): number {
     if (
@@ -89,7 +125,7 @@ export class StructuralAnalysis {
     }
     const body = (text === undefined
       ? undefined
-      : decomposeBody(
+      : this.decompose(
           text,
           entry.body.shapeKind === 'Detected JSON canonical values'
             ? 'application/json'
@@ -102,10 +138,7 @@ export class StructuralAnalysis {
     if (!headers) return 0;
     const combine = (body: ResponseSlots): ResponseSlots => ({
       skeleton: JSON.stringify([headers.skeleton, body.skeleton]),
-      slots: [
-        ...headers.slots,
-        ...body.slots.map((s) => ({ ...s, path: JSON.stringify(['body', s.path]) })),
-      ],
+      slots: headers.slots.length ? [...headers.slots, ...body.slots] : body.slots,
     });
     const { slots, skeleton } = combine(body);
     // A generic text response may become valid JSON when an explicit input is
@@ -116,7 +149,7 @@ export class StructuralAnalysis {
       /^text\/plain(?:;|$)/i.test(entry.mime) &&
       inputs.some((v) => v.value === '') &&
       text !== undefined
-        ? decomposeBody(text, 'text/plain')
+        ? this.decompose(text, 'text/plain')
         : undefined;
     const emptyText = alternateBody ? combine(alternateBody) : undefined;
     this.observations.set(entry.id, {
@@ -126,6 +159,7 @@ export class StructuralAnalysis {
       captured: JSON.stringify([entry.responseHeaders, entry.body.hash ?? 'body-not-captured']),
       emptyText,
       diagnostics: headers.diagnostics,
+      body,
     });
     return (
       256 +
@@ -139,6 +173,65 @@ export class StructuralAnalysis {
       slots.reduce((n, s) => n + 96 + 2 * (s.path.length + s.value.length), 0) +
       inputs.reduce((n, value) => n + inputStorageBytes(value), 0)
     );
+  }
+
+  // Keep first and last occurrences of an exact evidence combination. This
+  // preserves both insertion order and last-value wins in observation maps.
+  // Reflection inputs, occurrence identities and clock-dependent slots are
+  // part of the key; response equality alone is insufficient.
+  private compactCohort(rows: CohortObservation[]) {
+    const aliases = new Map<number, number[]>();
+    if (rows.length < 64) return { rows, aliases };
+    type Unit = {
+      first: CohortObservation;
+      last: CohortObservation;
+      firstAt: number;
+      lastAt: number;
+      ids: number[];
+    };
+    const index = new ExactCache<Unit>();
+    const units: Unit[] = [];
+    for (let at = 0; at < rows.length; at++) {
+      const row = rows[at];
+      const key = JSON.stringify([
+        row.observation,
+        row.slots,
+        row.inputs,
+        this.observations.get(row.id)!.diagnostics,
+      ]);
+      if (key.length > 16 * 1024) return { rows, aliases };
+      const found = index.get(key);
+      if (found) {
+        found.last = row;
+        found.lastAt = at;
+        found.ids.push(row.id);
+      } else {
+        const unit = { first: row, last: row, firstAt: at, lastAt: at, ids: [row.id] };
+        units.push(unit);
+        index.set(key, unit, 64);
+      }
+      // Do not pay for compaction on predominantly unique evidence.
+      if ((at === 63 && units.length > 48) || units.length > 4096) return { rows, aliases };
+    }
+    const kept: { row: CohortObservation; at: number }[] = [];
+    for (const unit of units) {
+      kept.push({ row: unit.first, at: unit.firstAt });
+      if (unit.ids.length > 1) {
+        kept.push({ row: unit.last, at: unit.lastAt });
+        aliases.set(unit.first.id, unit.ids.slice(0, -1));
+        aliases.set(unit.last.id, [unit.last.id]);
+      }
+    }
+    kept.sort((a, b) => a.at - b.at);
+    return { rows: kept.map((item) => item.row), aliases };
+  }
+
+  reviewStructure(id: number): ResponseSlots | undefined {
+    return this.observations.get(id)?.body;
+  }
+
+  releaseObservations(): void {
+    this.observations.clear();
   }
 
   classify(entries: readonly Entry[]): Map<number, StructuralIdentity> {
@@ -178,13 +271,16 @@ export class StructuralAnalysis {
     }
     const identities = new Map<number, StructuralIdentity>();
     const limited = new Set<number>();
-    const classify = (cohort: string, rows: CohortObservation[], extension = false) => {
+    const classify = (cohort: string, originalRows: CohortObservation[], extension = false) => {
+      const { rows, aliases: originalIds } = this.compactCohort(originalRows);
       const exhausted = new Set<number>();
       const onLimit = (id: number) => {
-        exhausted.add(id);
-        if (!limited.has(id)) {
-          limited.add(id);
-          this.stats.entryLimited++;
+        for (const original of originalIds.get(id) ?? [id]) {
+          exhausted.add(original);
+          if (!limited.has(original)) {
+            limited.add(original);
+            this.stats.entryLimited++;
+          }
         }
       };
       const onWork = (n: number) => (this.stats.work += n);
@@ -196,10 +292,10 @@ export class StructuralAnalysis {
         onLimit,
         onWork,
       );
-      const classifyRows = (members: CohortObservation[]) =>
-        classifyCohort(members, onLimit, onWork, work);
+      const classifyRows = (members: CohortObservation[], allowIdentifierDistribution = true) =>
+        classifyCohort(members, onLimit, onWork, work, allowIdentifierDistribution);
       const classified = classifyRows(rows);
-      // Diagnostic header presence and occurrence counts do not define cohorts.
+      // Sparse header passes retain literal values unless cohort evidence supports normalization.
       // Sparse per-occurrence passes avoid a rows × union-of-header-names allocation.
       const fields = new Map<string, CohortObservation[]>();
       const capturedHeaders = new Map<number, string>();
@@ -212,7 +308,8 @@ export class StructuralAnalysis {
           fields.set(slot.path, members);
         }
       }
-      const headerNoise = new Set(capturedHeaders.values()).size > 1;
+      const headerNoise = new Set<number>();
+      const headerReflections = new Set<number>();
       const aliases = new Map(
         [...classified].map(([id, value]) => [
           id,
@@ -222,10 +319,25 @@ export class StructuralAnalysis {
       const headerParts = new Map(rows.map((row) => [row.id, [] as unknown[]]));
       for (const path of [...fields.keys()].sort()) {
         const members = fields.get(path)!;
-        if (!members.some((row) => work.matches.get(row.id)?.has(JSON.stringify([path, 'string']))))
+        if (members.every((row) => exhausted.has(row.id))) continue;
+        const value = members[0].slots[0].value;
+        if (members.every((row) => row.slots[0].value === value)) {
+          // Constant fields need no inference, but their presence, occurrence
+          // and literal value must still participate in the final identity.
+          const literal = [path, ['literal', value]];
+          for (const row of members)
+            if (!exhausted.has(row.id)) headerParts.get(row.id)!.push(literal);
           continue;
-        for (const [id, header] of classifyRows(members)) {
-          if (!header.reflection) continue;
+        }
+        // Generic identifier diversity can describe a small policy vocabulary.
+        // Headers rely on recognized formats or corroborated reflection.
+        const headers = classifyRows(members, false);
+        for (const [id, header] of headers) {
+          // Keep mixed-cohort evidence intact, but exhausted rows use literal
+          // captured headers and do not need parsed/remapped identities.
+          if (exhausted.has(id)) continue;
+          if (header.noise) headerNoise.add(id);
+          if (header.reflection) headerReflections.add(id);
           const bindings = aliases.get(id)!;
           const remap = (part: unknown): unknown => {
             if (Array.isArray(part)) return part.map(remap);
@@ -247,16 +359,15 @@ export class StructuralAnalysis {
         const identity = {
           ...original,
           key: JSON.stringify([original.key, parts]),
-          reflection:
-            original.reflection || (!exhausted.has(id) && headerParts.get(id)!.length > 0),
-          noise: original.noise || headerNoise,
+          reflection: original.reflection || (!exhausted.has(id) && headerReflections.has(id)),
+          noise: original.noise || (!exhausted.has(id) && headerNoise.has(id)),
           noisePaths: [
             ...original.noisePaths,
-            ...(headerNoise ? [JSON.stringify(['header'])] : []),
+            ...(!exhausted.has(id) && headerNoise.has(id) ? [JSON.stringify(['header'])] : []),
           ],
         };
         if (extension && !identity.reflection) continue;
-        identities.set(id, {
+        const output: StructuralIdentity = {
           ...identity,
           cohort,
           normalizations: [
@@ -271,7 +382,8 @@ export class StructuralAnalysis {
               }),
             ),
           ],
-        });
+        };
+        for (const original of originalIds.get(id) ?? [id]) identities.set(original, output);
       }
     };
     for (const [cohort, rows] of cohorts) classify(cohort, rows);
@@ -279,7 +391,6 @@ export class StructuralAnalysis {
       const peers = cohorts.get(cohort);
       if (peers && peers.length >= 2) classify(cohort, [...peers, ...rows], true);
     }
-    this.observations.clear();
     return identities;
   }
 }

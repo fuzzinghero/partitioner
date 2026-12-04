@@ -152,7 +152,7 @@ const cases: [string, ReturnType<typeof entry>[]][] = [
     ),
   ],
   [
-    'groups cache lifetime diagnostics',
+    'preserves cache lifetime policies',
     [60, 120, 180, 240].map((v, i) =>
       entry(
         i,
@@ -173,7 +173,7 @@ const cases: [string, ReturnType<typeof entry>[]][] = [
   ],
 ];
 
-const expected = [1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2];
+const expected = [5, 1, 1, 1, 2, 1, 1, 1, 5, 1, 4, 2];
 for (const [i, [name, entries]] of cases.entries()) {
   it(String(name), async () => {
     const raw = JSON.stringify({ log: { entries } });
@@ -232,7 +232,7 @@ it('normalizes multiple cookie fields while preserving cookie order and attribut
     2,
   );
 });
-it('normalizes anonymous diagnostic header values and labels while retaining raw evidence', async () => {
+it('normalizes supported header values while preserving literal labels and raw evidence', async () => {
   const entries = Array.from({ length: 4 }, (_, i) =>
     entry(
       i,
@@ -245,7 +245,7 @@ it('normalizes anonymous diagnostic header values and labels while retaining raw
   expect(a.outcomes[0].normalizations).toContain('response-headers');
   entries[3].response.headers[0].value = `different=${token(3)}; elapsed=15.4ms`;
   expect((await analyze(new Blob([JSON.stringify({ log: { entries } })]))).outcomes).toHaveLength(
-    1,
+    2,
   );
 });
 it.each(['application/json', 'application/octet-stream'])(
@@ -340,7 +340,7 @@ describe('capture-wide structural policy', () => {
   });
 
   it.each(['opaque-result-A', '11111111-1111-4111-8111-111111111111'])(
-    'normalizes unreflected correlation values on missing-body responses: %s',
+    'requires format evidence for unreflected correlation values on missing-body responses: %s',
     async (token) => {
       const rows = [token, token.replace(/.$/, '2')].map((value) => ({
         request: { method: 'GET', url: 'https://example.test/echo', headers: [] },
@@ -351,8 +351,10 @@ describe('capture-wide structural policy', () => {
         },
       }));
       const result = await analyze(capture(rows));
-      expect(result.outcomes.map((g) => g.members)).toEqual([[0, 1]]);
-      expect(result.outcomes[0].match).toBe('inferred-noise');
+      expect(result.outcomes.map((g) => g.members)).toEqual(
+        token === 'opaque-result-A' ? [[0], [1]] : [[0, 1]],
+      );
+      if (token !== 'opaque-result-A') expect(result.outcomes[0].match).toBe('inferred-noise');
       expect(
         result.entries.every((e) => e.body.state === 'missing' && e.body.hash === undefined),
       ).toBe(true);
@@ -664,7 +666,7 @@ describe('capture-wide structural policy', () => {
     expect(result.summary.warnings.some((w) => /reflection.*work/.test(w))).toBe(false);
   });
 
-  it('normalizes repeated diagnostic values while preserving malformed header boundaries', async () => {
+  it('preserves repeated literal values and malformed header boundaries', async () => {
     const rows = ['a', 'b'].flatMap((v) => [
       {
         ...exchange('', 'same'),
@@ -687,7 +689,7 @@ describe('capture-wide structural policy', () => {
       },
     ]);
     const result = await analyze(capture(rows));
-    expect(result.outcomes.map((g) => g.members)).toEqual([[0, 2], [1], [3]]);
+    expect(result.outcomes.map((g) => g.members)).toEqual([[0], [1], [2], [3]]);
   });
 
   it.each([
@@ -3662,7 +3664,7 @@ describe('uncorroborated copy exclusions', () => {
       expect(result.outcomes.map((g) => g.members.length).sort()).toEqual([1, 1, 1, 2]);
     }
   });
-  it('normalizes independently supported numeric noise while retaining a lone copied value', async () => {
+  it('preserves numeric states alongside a lone copied value', async () => {
     const entries = [21, 34, 55, 89, 144].map((count, i) =>
       entry(i, { count }, { query: i === 0 ? 'q=21' : '' }),
     );
@@ -3670,7 +3672,7 @@ describe('uncorroborated copy exclusions', () => {
       (await analyze(new Blob([JSON.stringify({ log: { entries } })]))).outcomes.map(
         (g) => g.members,
       ),
-    ).toEqual([[0], [1, 2, 3, 4]]);
+    ).toEqual([[0], [1], [2], [3], [4]]);
   });
   it('retains independently supported format noise around a complete copied token', async () => {
     const entries = [1, 2, 3].map((i) => {
@@ -3682,5 +3684,234 @@ describe('uncorroborated copy exclusions', () => {
         (g) => g.members,
       ),
     ).toEqual([[0, 1, 2]]);
+  });
+});
+
+describe('grouping policy boundaries', () => {
+  type Header = { name: string; value: string };
+  const trace = (i: number) => createHash('sha256').update(`trace-${i}`).digest('hex');
+  const exchange = (value: unknown, headers: Header[] = []) => ({
+    request: { method: 'GET', url: 'https://example.test/result', headers: [] },
+    response: {
+      status: 200,
+      headers,
+      content: { mimeType: 'application/json', text: JSON.stringify(value) },
+    },
+  });
+  const run = (entries: ReturnType<typeof exchange>[], totalBodyBytes = 0) =>
+    analyze(new Blob([JSON.stringify({ log: { entries } })]), { limits: { totalBodyBytes } });
+
+  describe('numeric outcome boundaries', () => {
+    it.each([2, 3, 4, 5, 6, 7, 8, 9, 10])(
+      'exposes each of %i numeric states within ten representatives',
+      async (n) => {
+        const values = [100, -1, ...Array.from({ length: n - 2 }, (_, i) => i)];
+        for (const render of [
+          (v: number) => v,
+          (v: number) => String(v),
+          (v: number) => `Value ${v}`,
+        ]) {
+          const entries = [...Array<number>(50).fill(100), ...values.slice(1)].map((v, i) =>
+            exchange({ arbitrary: render(v), observed: trace(i) }),
+          );
+          for (const ordered of [entries, [...entries].reverse()]) {
+            const result = await run(ordered);
+            expect(result.outcomes).toHaveLength(n);
+            const selected = result.outcomes
+              .slice(0, 10)
+              .map((g) => JSON.parse(ordered[g.representative].response.content.text).arbitrary);
+            expect(new Set(selected)).toEqual(new Set(values.map(render)));
+          }
+        }
+      },
+    );
+
+    it('keeps ambiguous readings literal and compresses measurements with units', async () => {
+      const bare = Array.from({ length: 32 }, (_, i) => exchange({ arbitrary: 20 + i }));
+      expect((await run(bare)).outcomes.map((group) => group.members)).toEqual(
+        bare.map((_, i) => [i]),
+      );
+      const measured = Array.from({ length: 32 }, (_, i) => exchange({ arbitrary: `${20 + i}ms` }));
+      expect((await run(measured)).outcomes).toHaveLength(1);
+    });
+  });
+
+  describe('high-cardinality numeric responses', () => {
+    it.each(['number', 'string', 'text', 'header'])(
+      'keeps distinct %s values visible across capture sizes',
+      async (kind) => {
+        for (const count of [15, 16, 32]) {
+          for (const render of [
+            (i: number) => 20 + i,
+            (i: number) => 0.125 + i / 1000,
+            (i: number) => 1700000000 + i,
+            (i: number) => 1700000000000 + i,
+          ]) {
+            const entries = Array.from({ length: count }, (_, i) => {
+              const value = render(i);
+              return exchange(
+                {
+                  arbitrary:
+                    kind === 'number'
+                      ? value
+                      : kind === 'string'
+                        ? String(value)
+                        : kind === 'text'
+                          ? `Observed ${value}`
+                          : 'same',
+                  clock: `2026-11-09T10:00:${String(i).padStart(2, '0')}Z`,
+                },
+                kind === 'header' ? [{ name: 'Arbitrary-Value', value: String(value) }] : [],
+              );
+            });
+            for (const ordered of [entries, [...entries].reverse()]) {
+              expect((await run(ordered)).outcomes.map((group) => group.members)).toEqual(
+                ordered.map((_, i) => [i]),
+              );
+            }
+          }
+        }
+      },
+    );
+
+    it.each(['number', 'header'])(
+      'preserves repeated %s readings despite independent traces and exact replays',
+      async (kind) => {
+        const readings = Array.from({ length: 128 }, (_, i) => {
+          const value = i % 32;
+          return exchange(
+            { value: kind === 'number' ? value : 'same', trace: trace(i) },
+            kind === 'header' ? [{ name: 'Arbitrary-Counter', value: String(value) }] : [],
+          );
+        });
+        const entries = [...readings, ...readings.slice(0, 16)];
+        for (const ordered of [entries, [...entries].reverse()]) {
+          const expected = new Map<number, number[]>();
+          for (const [i, entry] of ordered.entries()) {
+            const value =
+              kind === 'number'
+                ? Number(JSON.parse(entry.response.content.text).value)
+                : Number(entry.response.headers[0].value);
+            const members = expected.get(value) ?? [];
+            members.push(i);
+            expected.set(value, members);
+          }
+          expect((await run(ordered)).outcomes.map((group) => group.members)).toEqual([
+            ...expected.values(),
+          ]);
+        }
+      },
+    );
+
+    it('preserves protected cache-policy numbers even at high cardinality', async () => {
+      const entries = Array.from({ length: 32 }, (_, i) =>
+        exchange({ same: true }, [
+          { name: 'Cache-Control', value: `max-age=${i}` },
+          { name: 'Unfamiliar-Trace', value: trace(i) },
+        ]),
+      );
+      expect((await run(entries)).outcomes).toHaveLength(32);
+    });
+  });
+
+  it.each(['body', 'header', 'cookie'])(
+    'compresses mixed digit-only and hexadecimal opaque strings in a %s',
+    async (section) => {
+      const values = ['1234567890123456', 'abcdef1234567890', '0123456666666666'];
+      const entries = values.map((value) =>
+        exchange(
+          section === 'body' ? { identifier: value } : { same: true },
+          section === 'header'
+            ? [{ name: 'Unfamiliar-Identifier', value }]
+            : section === 'cookie'
+              ? [{ name: 'Set-Cookie', value: `sid=${value}; Path=/; HttpOnly` }]
+              : [],
+        ),
+      );
+      for (const ordered of [entries, [...entries].reverse()]) {
+        const result = await run(ordered);
+        expect(result.outcomes.map((group) => group.members)).toEqual([[0, 1, 2]]);
+        expect(result.entries.map((entry) => entry.responseHeaders)).toEqual(
+          ordered.map((entry) => entry.response.headers),
+        );
+      }
+      const numeric = [1234567890123456, 2345678901234567, 3456789012345678].map((identifier) =>
+        exchange({ identifier }),
+      );
+      expect((await run(numeric)).outcomes).toHaveLength(3);
+    },
+  );
+});
+
+describe('compacted cohort evidence', () => {
+  const row = (text = '{"value":1}', headers = [{ name: 'X-Input', value: 'fixed' }]) => ({
+    request: { method: 'GET', url: 'https://example.test/items', headers },
+    response: { status: 200, headers: [], content: { mimeType: 'application/json', text } },
+  });
+  const capture = (entries: unknown[]) => new Blob([JSON.stringify({ log: { entries } })]);
+
+  it('compacts repeated evidence while preserving request-copy exclusions from identifier inference', async () => {
+    const values = ['refA1001', 'refA1001', 'refB1002', 'refC1003', 'refD1004', 'refA1001'];
+    for (const reverse of [false, true]) {
+      const pattern = values.map((value, i) => {
+        const e = row(JSON.stringify({ value }));
+        if (i === 1) e.request.url += '?q=refA1001';
+        return e;
+      });
+      if (reverse) pattern.reverse();
+      const entries = Array.from({ length: 20 }, () => pattern).flat();
+      const result = await analyze(capture(entries));
+      expect(result.outcomes.map((g) => g.members.length).sort((a, b) => a - b)).toEqual([
+        ...Array<number>(3).fill(20),
+        60,
+      ]);
+      const withoutCopy = await analyze(
+        capture(
+          entries.map((entry) => ({
+            ...entry,
+            request: { ...entry.request, url: entry.request.url.replace('?q=refA1001', '') },
+          })),
+        ),
+      );
+      expect(withoutCopy.outcomes).toHaveLength(1);
+      expect(withoutCopy.outcomes[0].normalizations).toContain('response-telemetry');
+      expect(result.entries.map((e) => e.url)).toEqual(entries.map((e) => e.request.url));
+      expect(result.outcomes.flatMap((g) => g.members).sort((a, b) => a - b)).toEqual(
+        Array.from({ length: entries.length }, (_, i) => i),
+      );
+    }
+  });
+  it('expands compact reflection and typed-empty alternate identities back to every original entry', async () => {
+    const pattern = ['alpha', 'bravo', ''].map((value) => {
+      const e = row(`[${value}]`);
+      e.response.content.mimeType = 'text/plain';
+      e.request.url += '?q=' + value;
+      return e;
+    });
+    const entries = Array.from({ length: 30 }, () => pattern).flat();
+    const result = await analyze(capture(entries));
+    expect(result.outcomes).toHaveLength(1);
+    expect(result.outcomes[0].members).toEqual(Array.from({ length: 90 }, (_, i) => i));
+    expect(result.summary.reflection?.fingerprinted).toBe(90);
+  });
+  it('preserves clock-dependent cookie expiry interpretation with pooled body features and compact cohorts', async () => {
+    const pattern = [3600, 3601, 7200].map((lifetime, i) => {
+      const e = row('{"same":true}');
+      const clock = Date.UTC(2026, 10, 9, 10, 0, i);
+      e.response.headers = [
+        { name: 'Date', value: new Date(clock).toUTCString() },
+        {
+          name: 'Set-Cookie',
+          value: `sid=fixed; Expires=${new Date(clock + lifetime * 1000).toUTCString()}; Path=/`,
+        },
+      ] as never;
+      return e;
+    });
+    const entries = Array.from({ length: 30 }, () => pattern).flat();
+    const result = await analyze(capture(entries));
+    expect(result.outcomes.map((g) => g.members.length).sort((a, b) => a - b)).toEqual([30, 60]);
+    expect(result.entries.map((e) => e.responseHeaders)).toEqual(
+      entries.map((e) => e.response.headers),
+    );
   });
 });

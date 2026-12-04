@@ -46,6 +46,48 @@ describe('HAR worker handlers', () => {
         type: 'error',
         code: 'INVALID_ARGUMENT',
       });
+      const exhausted = new Blob([
+        JSON.stringify({
+          log: {
+            entries: [
+              {
+                request: { method: 'GET', url: 'https://example.test/first', headers: [] },
+                response: {
+                  status: 200,
+                  headers: [],
+                  content: { mimeType: 'application/json', text: '{"first":1}' },
+                },
+              },
+              {
+                request: {
+                  method: 'POST',
+                  url: 'https://example.test/second',
+                  headers: [],
+                  postData: { mimeType: 'text/plain', text: 'original request' },
+                },
+                response: { status: 200, headers: [], content: { text: '{"second":2}' } },
+              },
+            ],
+          },
+        }),
+      ]);
+      expect(
+        (
+          await send({
+            type: 'import',
+            file: exhausted,
+            limits: { totalShapeNodes: 2, totalBodyBytes: 0 },
+          })
+        ).type,
+      ).toBe('ready');
+      const recovered = await send({ type: 'entry', id: 1 });
+      expect(recovered).toMatchObject({
+        type: 'entry',
+        data: { requestBody: { text: 'original request' }, body: { state: 'binary' } },
+      });
+      expect(recovered.type === 'entry' && recovered.data.body.text).toBeUndefined();
+      expect((await send({ type: 'compare', reference: 1, comparison: 1 })).type).toBe('compare');
+      expect((await send({ type: 'import', file, contexts: [[0]] })).type).toBe('ready');
       const entry = await send({ type: 'entry', id: 0 });
       expect(entry.type).toBe('entry');
       if (entry.type === 'entry') {
@@ -72,6 +114,50 @@ describe('HAR worker handlers', () => {
         expect(Object.keys(reread.data.body)).not.toContain('hash');
         expect(reread.data.body.preview?.length).toBe(16383);
       }
+      const original = JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: { method: 'GET', url: 'https://example.test/limited', headers: [] },
+              response: {
+                status: 200,
+                headers: [],
+                content: { mimeType: 'text/plain', text: 'ACCEPTED' + 'x'.repeat(56) },
+              },
+            },
+          ],
+        },
+      });
+      let changed = false;
+      const mutable = new (class extends Blob {
+        override slice(start?: number, end?: number, type?: string) {
+          return changed
+            ? new Blob([original.slice(start, end).replace('ACCEPTED', 'REJECTED')])
+            : super.slice(start, end, type);
+        }
+      })([original]);
+      expect(
+        (
+          await send({
+            type: 'import',
+            file: mutable,
+            limits: { bodyBytes: 16, totalBodyBytes: 0 },
+          })
+        ).type,
+      ).toBe('ready');
+      const preview = await send({ type: 'entry', id: 0 });
+      expect(preview.type === 'entry' && preview.data.body.preview).toBe(
+        'ACCEPTED' + 'x'.repeat(56),
+      );
+      changed = true;
+      expect(await send({ type: 'entry', id: 0 })).toMatchObject({
+        type: 'error',
+        code: 'SOURCE_CHANGED',
+      });
+      expect(await send({ type: 'compare', reference: 0, comparison: 0 })).toMatchObject({
+        type: 'error',
+        code: 'SOURCE_CHANGED',
+      });
       expect(
         (await send({ type: 'import', file, limits: { fileBytes: file.size - 1 } })).type,
       ).toBe('error');
@@ -145,9 +231,7 @@ describe('HAR worker handlers', () => {
         page: 0,
         search: '',
       });
-      expect(correlationGroups.type === 'groups' && correlationGroups.data.total).toBe(1);
-      if (correlationGroups.type === 'groups')
-        expect(correlationGroups.data.rows[0].match).toBe('inferred-noise');
+      expect(correlationGroups.type === 'groups' && correlationGroups.data.total).toBe(2);
       const correlationEntry = await send({ type: 'entry', id: 0 });
       expect(correlationEntry.type === 'entry' && correlationEntry.data.responseHeaders).toEqual([
         { name: 'X-Correlation-ID', value: 'allow' },

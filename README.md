@@ -22,7 +22,7 @@ const report = await analyzeReport(await openAsBlob('./capture.har'));
 console.log(JSON.stringify(report, null, 2));
 ```
 
-The JSON report contains request contexts, response partitions, sample exchanges and observed input variations. To try a small synthetic capture, see [examples](examples).
+The JSON report contains request contexts, response partitions, sample exchanges and observed input variations. Partitions appear in review order within each context. When the evidence budget is limited, failed exchanges and larger partitions receive priority, with review order breaking ties. To try a small synthetic capture, see [examples](examples).
 
 ## CLI
 
@@ -40,14 +40,34 @@ import { createAnalyzer } from '@fuzzinghero/partitioner/browser';
 const analyzer = createAnalyzer();
 try {
   await analyzer.analyze(file); // A HAR File or Blob.
-  const partitions = await analyzer.getPartitions();
-  console.log(partitions);
+  const review = await analyzer.getReview();
+  console.log(review.patterns);
+  if (review.examples.length) {
+    const entry = await analyzer.getEntry(review.examples[0].representative);
+    console.log(entry);
+  }
 } finally {
   analyzer.dispose();
 }
 ```
 
 Keep the analyzer alive while querying results. It also provides `getContexts`, `getMembers`, `getEntry`, `getRequestChanges` and `compare`.
+
+The suggested review includes up to 75 partition representatives by default.
+Set `count` to change the inspection budget. `patterns` summarizes the response
+patterns represented by `examples`, which are ordered for inspection. Review patterns
+mask complete numeric values in validated or detected JSON, XML, form data,
+and supported HTML spans. The pattern can survive display-text eviction.
+`patternsOutsidePage` counts patterns with no example on the current page.
+
+Pass the page’s `nextOffset` as `offset` to continue through the capture. To look
+at one pattern, pass its ID as `pattern` and its `nextOffset` as `offset`. A null
+`nextOffset` means that sequence has been exhausted. Use `getMembers(example.partition)`
+to browse all exchanges in a partition.
+
+In Node, use `reviewPage(analysis, query)` with the result of `analyze()` and
+`getEntry(analysis, example.representative)` to inspect the original exchange.
+The review APIs preserve partition membership.
 
 For Vite, supply a bundled worker:
 

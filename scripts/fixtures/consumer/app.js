@@ -4,6 +4,73 @@ import { HarError } from '@fuzzinghero/partitioner';
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
 };
+async function verifyReviewOrder(analyzer) {
+  const ordinary = 992;
+  const entries = Array.from({ length: 1024 }, (_, i) => ({
+    request: {
+      method: 'GET',
+      url: 'https://example.test/review',
+      headers: [{ name: 'X-Reference', value: 'capture-entry-' + i }],
+    },
+    response: {
+      status: 200,
+      headers: [],
+      content: {
+        mimeType: 'application/json',
+        text: JSON.stringify({ kind: i < ordinary ? 'normal' : 'exception', value: 4100 + i }),
+      },
+    },
+  }));
+  await analyzer.analyze(new Blob([JSON.stringify({ log: { entries } })]));
+  const suggestion = await analyzer.getReview();
+  check(
+    suggestion.examples.length === 75 &&
+      suggestion.patterns.length === 2 &&
+      suggestion.total === 1024 &&
+      suggestion.patternsOutsidePage === 0 &&
+      suggestion.nextOffset === 75,
+    'Default review groups 75 suggestions into two patterns',
+  );
+  const ordinaryPattern = suggestion.patterns[0];
+  const continuation = await analyzer.getReview({
+    pattern: ordinaryPattern.id,
+    offset: ordinaryPattern.nextOffset,
+    count: 1,
+  });
+  const original = await analyzer.getEntry(continuation.examples[0].representative);
+  check(
+    original.requestHeaders[0].value === entries[43].request.headers[0].value &&
+      original.body.text === entries[43].response.content.text,
+    'A pattern can be expanded to the next original exchange',
+  );
+  let discoveries = 0;
+  for (let page = 0; page < 4; page++) {
+    const result = await analyzer.getPartitions({
+      page,
+      pageSize: 16,
+    });
+    check(result.total === entries.length && result.page === page, 'Review order paginates');
+    for (const [offset, group] of result.rows.entries()) {
+      const inspection = page * 16 + offset;
+      const expected = Math.floor(inspection / 2) + (inspection % 2 === 1 ? ordinary : 0);
+      check(group.representative === expected && group.count === 1, 'Interleaved representative');
+      check(suggestion.examples[inspection].representative === expected, 'Suggested review order');
+      const entry = await analyzer.getEntry(group.representative);
+      check(
+        entry.requestHeaders[0].value === entries[expected].request.headers[0].value &&
+          entry.body.text === entries[expected].response.content.text,
+        'Review representative exposes the original request and response',
+      );
+      if (entry.id >= ordinary) discoveries++;
+      if ([10, 25, 50, 64].includes(inspection + 1))
+        check(discoveries === Math.floor((inspection + 1) / 2), 'Actual inspection budget');
+    }
+  }
+  const reviewed = await analyzer.getPartitions({ pageSize: 2 });
+  const members = await analyzer.getMembers(reviewed.rows[1].id);
+  check(members.total === 1 && members.rows[0].id === ordinary, 'Partition member access');
+}
+
 export async function verify(createWorker) {
   const analyzer = createAnalyzer({ createWorker });
   const file = new Blob([
@@ -71,6 +138,26 @@ export async function verify(createWorker) {
     } catch (error) {
       check(error instanceof HarError && error.code === 'INVALID_HAR', 'Coded import error');
     }
+    const numeric = new Blob([
+      JSON.stringify({
+        log: {
+          entries: Array.from({ length: 16 }, (_, value) => ({
+            request: { method: 'GET', url: 'https://example.test/numeric', headers: [] },
+            response: {
+              status: 200,
+              headers: [],
+              content: { mimeType: 'application/json', text: JSON.stringify({ value }) },
+            },
+          })),
+        },
+      }),
+    ]);
+    await analyzer.analyze(numeric);
+    const numericGroups = await analyzer.getPartitions();
+    check(
+      numericGroups.total === 16 && numericGroups.rows.every((group) => group.count === 1),
+      'Worker preserves distinct result codes',
+    );
     const controller = new AbortController();
     const cancelled = analyzer.analyze(file, { signal: controller.signal });
     controller.abort('private abort reason');
@@ -406,6 +493,7 @@ export async function verify(createWorker) {
       );
       check(!('noise' in sample.body), 'Private diagnostic fingerprint stays internal');
     }
+    await verifyReviewOrder(analyzer);
   } finally {
     analyzer.dispose();
   }

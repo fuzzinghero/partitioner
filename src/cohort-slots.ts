@@ -1,12 +1,12 @@
 import type { ResponseSlot } from './response-slots.js';
-import { distributionValue, valueGrammar } from './value-grammar.js';
+import { distributionValue, isBareNumeric, valueGrammar } from './value-grammar.js';
 
 export type SlotClassification = 'constant' | 'volatile' | 'behavioral';
 
 /** Caller supplies distinct complete observations, not frequency-weighted replay rows. */
 export function classifyVariance(
   slots: readonly ResponseSlot[],
-  volatilePeer = false,
+  allowIdentifierDistribution = true,
 ): SlotClassification {
   if (!slots.length) return 'behavioral';
   const values = new Set(slots.map((s) => s.value));
@@ -14,18 +14,18 @@ export function classifyVariance(
   const type = slots[0].type;
   if (!slots.every((s) => s.type === type) || !['string', 'number'].includes(type))
     return 'behavioral';
-  const grammars = slots.map((s) => (s.type === 'number' ? undefined : valueGrammar(s.value)));
+  if (type === 'number') return 'behavioral';
+  const grammars = slots.map((s) => valueGrammar(s.value));
   if (grammars[0] && grammars.every((g) => g === grammars[0])) return 'volatile';
   if (grammars.every(Boolean)) return 'behavioral';
+  // Recognized opaque strings retain their existing format policy, including
+  // digit-only IDs. Keep bare numeric strings out of identifier inference.
+  if (slots.some((s) => isBareNumeric(s.value))) return 'behavioral';
   if (
-    ((slots.every(
-      (s) =>
-        s.type === 'number' ||
-        (s.type === 'string' && /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(s.value)),
-    ) &&
-      (values.size >= 4 || volatilePeer)) ||
-      (values.size >= 4 && values.size / slots.length >= 0.75)) &&
-    slots.every((s) => distributionValue(s.value, type))
+    allowIdentifierDistribution &&
+    values.size >= 4 &&
+    values.size / slots.length >= 0.75 &&
+    slots.every((s) => distributionValue(s.value))
   )
     return 'volatile';
   return 'behavioral';
@@ -116,6 +116,7 @@ export function classifyCohort(
   onLimit?: (id: number) => void,
   onWork?: (units: number) => void,
   work?: CohortWork,
+  allowIdentifierDistribution = true,
 ): Map<number, CohortIdentity> {
   const result = new Map<number, CohortIdentity>();
   if (!rows.length) return result;
@@ -332,7 +333,11 @@ export function classifyCohort(
       ).values(),
     ];
     const format = unmatched.length ? valueGrammar(unmatched[0].value) : undefined;
-    if (slot.type === 'string' && format && classifyVariance(unmatched) === 'volatile')
+    if (
+      slot.type === 'string' &&
+      format &&
+      classifyVariance(unmatched, allowIdentifierDistribution) === 'volatile'
+    )
       for (const choice of choices) {
         const value = choice.row.slots[index].value;
         if (
@@ -372,7 +377,9 @@ export function classifyCohort(
             value: m.projection.values[i],
           })),
       );
-      const variance = populations.map((population) => classifyVariance(population));
+      const variance = populations.map((population) =>
+        classifyVariance(population, allowIdentifierDistribution),
+      );
       const independentFormats = populations.map((population) => {
         const format =
           population[0]?.type === 'string' ? valueGrammar(population[0].value) : undefined;
@@ -380,9 +387,6 @@ export function classifyCohort(
           ? format
           : undefined;
       });
-      if (variance.includes('volatile'))
-        for (let i = 0; i < variance.length; i++)
-          if (variance[i] === 'behavioral') variance[i] = classifyVariance(populations[i], true);
       for (const { row, projection } of members) {
         const state = states.get(row.id)!;
         const parts = projection.shape.map((part) => {

@@ -1,6 +1,7 @@
 /** Routing, security, representation/encoding and framing semantics stay literal. */
 export const protocolFields = new Set([
   'location',
+  'cache-control',
   'www-authenticate',
   'authorization',
   'proxy-authorization',

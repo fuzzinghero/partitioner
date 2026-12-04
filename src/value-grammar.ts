@@ -1,3 +1,6 @@
+export const isBareNumeric = (value: string) =>
+  /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value);
+
 export type ValueGrammar = 'timestamp:iso' | 'timestamp:http' | 'opaque' | `measurement:${string}`;
 
 /** Strict calendar syntax, independent of response clock correlation. Bare numbers are not dates. */
@@ -54,11 +57,8 @@ export function valueGrammar(value: string): ValueGrammar | undefined {
   }
   if (entropy >= 3.2) return 'opaque';
 }
-export function distributionValue(value: string, type: string): boolean {
-  if (type === 'number' || (type === 'string' && /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(value)))
-    return true;
+export function distributionValue(value: string): boolean {
   return (
-    type === 'string' &&
     value.length >= 8 &&
     /^[A-Za-z0-9_+/=.-]+$/.test(value) &&
     /[A-Za-z]/.test(value) &&

@@ -1,5 +1,6 @@
 import type { StructuralAnalysis } from './structural-analysis.js';
 import { responseMimeIdentity } from './body.js';
+import { interleavePatterns } from './review-order.js';
 import { inferFamilies } from './families.js';
 import { requestScope } from './request-index.js';
 import { HarError } from './parse.js';
@@ -252,9 +253,11 @@ export function partitionEntries(
     group.number = ++endpoint.variants;
   }
 
+  const reviewOutcomes = interleavePatterns(finalOutcomes, entries, structural);
+  structural?.releaseObservations();
   return {
     endpoints: [...endpoints.values()],
-    outcomes: finalOutcomes,
+    outcomes: reviewOutcomes,
     familyInferenceLimited: families.limited,
     ambiguousReflections,
   };

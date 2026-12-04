@@ -95,3 +95,19 @@ describe('untrusted capture boundaries', () => {
     } else await expect(analyze(new Blob([json]))).rejects.toThrow();
   });
 });
+
+it('keeps parser routing, duplicate-field validation and byte offsets correct after unknown-path churn', async () => {
+  const unknown = Array.from(
+    { length: 1500 },
+    (_, i) => `"ignored-${i}":{"text":"discarded","headers":[{"name":"x","value":"y"}]}`,
+  ).join(',');
+  const text = `{"log":{"entries":[{${unknown},"request":{"method":"GET","url":"https://example.test/雪","headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":"text/plain","text":"é🙂"}}}]}}`;
+  const bytes = new TextEncoder().encode(text);
+  const result = await analyze(new Blob([bytes]));
+  const entry = result.entries[0];
+  const raw = JSON.parse(new TextDecoder().decode(bytes.slice(entry.sourceStart, entry.sourceEnd)));
+  expect(raw.response.content.text).toBe('é🙂');
+  expect(entry.body.text).toBe('é🙂');
+  const duplicate = text.replace('"status":200', '"status":200,"status":201');
+  await expect(analyze(new Blob([duplicate]))).rejects.toThrow('Duplicate captured JSON field');
+});

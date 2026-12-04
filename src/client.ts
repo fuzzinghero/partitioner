@@ -1,7 +1,7 @@
 import { resolveLimits, fileLimitMessage } from './limits.js';
 import { HarError, throwIfAborted } from './errors.js';
 import type { HarErrorCode } from './errors.js';
-import type { Summary, AnalyzeOptions, Limits, AnalysisProgress } from './types.js';
+import type { Summary, AnalyzeOptions, Limits, AnalysisProgress, ReviewQuery } from './types.js';
 import type { Command, DataReply, Reply, Request, ReplyFor } from './protocol.js';
 
 export interface AnalyzerSnapshot {
@@ -292,6 +292,8 @@ export class AnalyzerClient {
     if (reply.type !== 'ready') throw new HarError('Unexpected import reply.', 'WORKER_FAILED');
     return reply.summary;
   };
+  getReview = async ({ signal, ...query }: ReviewQuery & OperationOptions = {}) =>
+    (await this.query({ ...query, type: 'review' }, signal)).data;
   getPartitions = async (options: GroupQuery = {}) =>
     (
       await this.query(

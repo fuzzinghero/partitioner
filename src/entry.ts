@@ -1,4 +1,4 @@
-import { readBody, sha256 } from './body.js';
+import { readBody, fingerprintText } from './body.js';
 import type { Budget } from './body.js';
 import {
   finite,
@@ -11,8 +11,6 @@ import {
 } from './parse.js';
 import type { Entry, Limits } from './types.js';
 import { contextTarget } from './context-target.js';
-
-const encoder = new TextEncoder();
 
 /** Read one HAR entry. Invalid components produce diagnostics without erasing independent evidence. */
 export async function analyzeEntry(
@@ -177,7 +175,7 @@ export async function analyzeEntry(
     responseHeadersAvailable:
       Array.isArray(response.headers) && !diagnostics.some((d) => d.startsWith('Response headers')),
     requestHeadersHash: Array.isArray(request.headers)
-      ? await sha256(encoder.encode(JSON.stringify(requestHeaders)))
+      ? await fingerprintText(JSON.stringify(requestHeaders), budget)
       : undefined,
     requestHeaders,
     responseHeaders,

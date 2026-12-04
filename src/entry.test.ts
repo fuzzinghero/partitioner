@@ -1,4 +1,7 @@
-import { expect, it, describe } from 'vitest';
+import { createHash } from 'node:crypto';
+import type { Budget } from './body.js';
+import { analyzeEntry } from './entry.js';
+import { expect, it, describe, vi } from 'vitest';
 import { analyze, compare, requestChanges } from './core.js';
 import { analyze as analyzeInternal } from './analyze.js';
 import { diffHeaders, compare as compareDiff } from './diff.js';
@@ -512,5 +515,41 @@ describe('untrusted capture boundaries', () => {
     expect(result.entries[0].status).toBe(200);
     expect(result.entries[0].body.text).toBe('{"denied":true}');
     expect(result.entries[0].diagnostics?.length).toBeGreaterThan(0);
+  });
+});
+
+describe('entry fingerprint reuse', () => {
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const row = (text = '{"value":1}', headers = [{ name: 'X-Input', value: 'fixed' }]) => ({
+    request: { method: 'GET', url: 'https://example.test/items', headers },
+    response: { status: 200, headers: [], content: { mimeType: 'application/json', text } },
+  });
+
+  it('reuses exact validated digests while computing real SHA-256 on misses in each analysis', async () => {
+    const hashing = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      const budget: Budget = { bytes: 0, nodes: 0 };
+      const first = await analyzeEntry(row(), 0, LIMITS, budget);
+      const second = await analyzeEntry(row(), 1, LIMITS, budget);
+      expect(first.body.hash).toBe(digest('{"value":1}'));
+      expect(second.body.hash).toBe(first.body.hash);
+      expect(first.requestHeadersHash).toBe(digest(JSON.stringify(row().request.headers)));
+      expect(hashing).toHaveBeenCalledTimes(3); // complete body, canonical shape, ordered headers
+      const independent = await analyzeEntry(row(), 0, LIMITS, { bytes: 0, nodes: 0 });
+      expect(independent.body.hash).toBe(first.body.hash);
+      expect(hashing).toHaveBeenCalledTimes(6);
+    } finally {
+      hashing.mockRestore();
+    }
+  });
+  it('keeps header order, duplicate occurrences and complete text in fingerprint identity', async () => {
+    const budget: Budget = { bytes: 0, nodes: 0 };
+    const a = { name: 'X-Same', value: 'first' },
+      b = { name: 'X-Same', value: 'second' };
+    for (const headers of [[a, b], [b, a], [a, a], [a], [a, b]]) {
+      const entry = await analyzeEntry(row('same', headers), 0, LIMITS, budget);
+      expect(entry.requestHeadersHash).toBe(digest(JSON.stringify(headers)));
+      expect(entry.requestHeaders).toEqual(headers);
+    }
   });
 });

@@ -1,4 +1,11 @@
-export { LIMITS, DIFF_LIMITS, PAGE_ROWS, MAX_PAGE_ROWS, PREVIEW_CHARS } from './types.js';
+export {
+  LIMITS,
+  DIFF_LIMITS,
+  PAGE_ROWS,
+  REVIEW_COUNT,
+  MAX_PAGE_ROWS,
+  PREVIEW_CHARS,
+} from './types.js';
 export type {
   CaptureOptions,
   AnalysisProgress,
@@ -12,6 +19,10 @@ export type {
   EntryRow,
   GroupRow,
   Page,
+  ReviewQuery,
+  ReviewPage,
+  ReviewPattern,
+  ReviewExample,
   Change,
   Comparison,
   RequestChangeKind,

@@ -1,5 +1,7 @@
 import * as engine from './analyze.js';
 import { HarError } from './errors.js';
+import { hydrateEntry } from './hydrate-entry.js';
+import { reviewPage as projectReview } from './review-order.js';
 import { compare as compareInternal } from './diff.js';
 import {
   requestChanges as requestChangesInternal,
@@ -10,6 +12,7 @@ import type {
   Entry as InternalEntry,
   AnalyzeOptions,
   Limits,
+  ReviewQuery,
 } from './types.js';
 import type { Analysis, Body, Entry } from './public-types.js';
 import { createReport, reportLimits } from './report.js';
@@ -102,6 +105,15 @@ export { REPORT_LIMITS } from './report.js';
 export const analyzeEntry = async (
   ...args: Parameters<typeof engine.analyzeEntry>
 ): Promise<Entry> => publicEntry(await engine.analyzeEntry(...args), true);
+export const reviewPage = (analysis: Analysis, query?: ReviewQuery) =>
+  projectReview(internalAnalysis(analysis), query);
+
+export async function getEntry(analysis: Analysis, id: number): Promise<Entry> {
+  const internal = internalAnalysis(analysis);
+  if (!Number.isSafeInteger(id) || id < 0 || id >= internal.entries.length)
+    throw new HarError('Entry unavailable.', 'INVALID_ARGUMENT');
+  return publicEntry(await hydrateEntry(internal, internal.entries[id]));
+}
 export const groupPage = (
   analysis: Analysis,
   kind: 'endpoints' | 'outcomes',
